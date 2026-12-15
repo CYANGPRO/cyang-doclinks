@@ -56,7 +56,7 @@ async function deleteOlderThan(args: {
   days: number;
 }): Promise<RetentionResult> {
   const { table, columnCandidates, days } = args;
-  const cutoffExpr = sql`(now() - (${days}::int * interval '1 day'))`;
+  // The async sql wrapper executes each template. Bind days in the DELETE itself.
 
   for (const col of columnCandidates) {
     try {
@@ -65,7 +65,7 @@ async function deleteOlderThan(args: {
         const res = (await sql`
           with d as (
             delete from public.doc_views
-            where created_at < ${cutoffExpr}
+            where created_at < (now() - (${days}::int * interval '1 day'))
             returning 1
           )
           select count(*)::int as deleted from d
@@ -77,7 +77,7 @@ async function deleteOlderThan(args: {
         const res = (await sql`
           with d as (
             delete from public.doc_audit
-            where created_at < ${cutoffExpr}
+            where created_at < (now() - (${days}::int * interval '1 day'))
             returning 1
           )
           select count(*)::int as deleted from d
@@ -89,7 +89,7 @@ async function deleteOlderThan(args: {
         const res = (await sql`
           with d as (
             delete from public.doc_access_log
-            where accessed_at < ${cutoffExpr}
+            where accessed_at < (now() - (${days}::int * interval '1 day'))
             returning 1
           )
           select count(*)::int as deleted from d
@@ -101,7 +101,7 @@ async function deleteOlderThan(args: {
         const res = (await sql`
           with d as (
             delete from public.doc_access_log
-            where created_at < ${cutoffExpr}
+            where created_at < (now() - (${days}::int * interval '1 day'))
             returning 1
           )
           select count(*)::int as deleted from d

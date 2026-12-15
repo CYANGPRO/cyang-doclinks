@@ -99,6 +99,7 @@ jobs:
           tests/crypto-secrets.spec.ts
           tests/stripe-webhook-verify.spec.ts
           tests/key-rotation-config.spec.ts
+          tests/retention-query.spec.ts
           tests/billing-subscription-helpers.spec.ts
           tests/security-policy.spec.ts
           tests/public-runtime-config.spec.ts
