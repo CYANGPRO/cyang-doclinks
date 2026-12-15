@@ -14,6 +14,7 @@ import { getPlanForUser, incrementUploads } from "@/lib/monetization";
 import { enforceGlobalApiRateLimit, clientIpKey, logDbErrorEvent, logSecurityEvent, detectStorageSpike } from "@/lib/securityTelemetry";
 import { getR2Bucket, r2Client } from "@/lib/r2";
 import { enqueueDocScan } from "@/lib/scanQueue";
+import { scannableUploadLimit } from "@/lib/malwareScannerConfig";
 import { encryptAes256Gcm, generateDataKey, generateIv, wrapDataKey } from "@/lib/encryption";
 import { getActiveMasterKeyOrThrow } from "@/lib/masterKeys";
 import { getRouteTimeoutMs, isRouteTimeoutError, withRouteTimeout } from "@/lib/routeTimeout";
@@ -386,7 +387,7 @@ export async function postUploadCompleteRoute(
 
     // 3) Verify the object exists in R2 and matches expected constraints.
     // This closes the bypass where a client can lie about size/type during presign.
-    const absMax = Number(process.env.UPLOAD_ABSOLUTE_MAX_BYTES || 104_857_600); // 100 MB default
+    const absMax = scannableUploadLimit();
 
     // Pull expected size and encryption flag from DB.
     const verifyRows = (await deps.sql`

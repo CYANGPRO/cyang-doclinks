@@ -513,6 +513,7 @@ export function createUploadRuntimeHarness(overrides?: Partial<UploadRuntimeDocS
         queuedStaleCount: 0,
         oldestQueuedAgeSeconds: 0,
       }),
+      verifyIdleDeployment: async () => null,
       claimQueuedJobs: async (maxJobs: number) => {
         const claimed = Array.from(scanJobs.values())
           .filter((job) => job.status === "queued")

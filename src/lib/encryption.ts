@@ -28,7 +28,7 @@ type MasterKeyValidation =
 
 const AES_KEY_BYTES = 32;
 const AES_GCM_IV_BYTES = 12;
-const AES_GCM_TAG_BYTES = 16;
+export const AES_GCM_TAG_BYTES = 16;
 const MAX_MASTER_KEYS_RAW_BYTES = 64 * 1024;
 const MAX_MASTER_KEYS_COUNT = 32;
 const MASTER_KEY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;

@@ -96,6 +96,8 @@ jobs:
           tests/security-telemetry-helpers.spec.ts
           tests/runtime-env.spec.ts
           tests/master-key-config.spec.ts
+          tests/malware-scan-ovh.spec.ts
+          tests/upload-runtime-proof.spec.ts
           tests/crypto-secrets.spec.ts
           tests/stripe-webhook-verify.spec.ts
           tests/key-rotation-config.spec.ts

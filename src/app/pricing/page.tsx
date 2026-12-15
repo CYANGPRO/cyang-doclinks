@@ -5,6 +5,7 @@ import { StructuredData } from "../components/StructuredData";
 import { SiteShell } from "../components/SiteShell";
 import { getPublicRuntimeConfig } from "@/lib/publicRuntimeConfig";
 import { FREE_PLAN, PRO_PLAN } from "@/lib/monetization";
+import { scannableUploadLimit } from "@/lib/malwareScannerConfig";
 
 export const runtime = "nodejs";
 export const revalidate = 300;
@@ -37,7 +38,7 @@ const TRUST_CHIPS = [
 const WHY_UPGRADE = [
   {
     title: "Higher throughput",
-    body: "More upload and storage capacity for real client-facing document delivery volume.",
+    body: "More storage for the documents you share with clients.",
   },
   {
     title: "Expanded delivery controls",
@@ -109,17 +110,20 @@ export default function PricingPage() {
     notFound();
   }
   const signupEnabled = publicConfig.signupEnabled;
+  const uploadLimit = scannableUploadLimit();
+  const freeUpload = formatBytesLabel(Math.min(uploadLimit, FREE_PLAN.maxFileSizeBytes ?? Infinity));
+  const proUpload = formatBytesLabel(Math.min(uploadLimit, PRO_PLAN.maxFileSizeBytes ?? Infinity));
   const primaryAccessHref = signupEnabled ? "/signup" : "/signin?intent=admin";
   const planHighlights = {
     free: [
-      `${formatBytesLabel(FREE_PLAN.maxFileSizeBytes)} max upload`,
+      `${freeUpload} max upload`,
       `${formatBytesLabel(FREE_PLAN.maxStorageBytes)} storage`,
       `${FREE_PLAN.maxActiveShares} active shares`,
       `${FREE_PLAN.maxViewsPerMonth} views/month`,
       "Core controlled delivery workflow",
     ],
     pro: [
-      `${formatBytesLabel(PRO_PLAN.maxFileSizeBytes)} max upload`,
+      `${proUpload} max upload`,
       `${formatBytesLabel(PRO_PLAN.maxStorageBytes)} storage`,
       "Unlimited active shares (soft monitored)",
       "Unlimited views (soft monitored)",
@@ -132,7 +136,7 @@ export default function PricingPage() {
       description: "Capacity and usage boundaries by plan.",
       rows: [
         { feature: "Price", free: "$0/month", pro: "$12/month" },
-        { feature: "Max file upload", free: formatBytesLabel(FREE_PLAN.maxFileSizeBytes), pro: formatBytesLabel(PRO_PLAN.maxFileSizeBytes) },
+        { feature: "Max file upload", free: freeUpload, pro: proUpload },
         { feature: "Total storage", free: formatBytesLabel(FREE_PLAN.maxStorageBytes), pro: formatBytesLabel(PRO_PLAN.maxStorageBytes) },
         { feature: "Active shares", free: String(FREE_PLAN.maxActiveShares ?? "Unlimited"), pro: "Unlimited (soft monitored)" },
         { feature: "Views", free: `${FREE_PLAN.maxViewsPerMonth}/month`, pro: "Unlimited (soft monitored)" },
@@ -375,7 +379,7 @@ export default function PricingPage() {
           <FitCard
             title="Choose Pro if"
             points={[
-              "You need more storage and larger file support",
+              "You need more storage for your documents",
               "You manage ongoing client or team delivery",
               "You want expanded audit visibility and automation",
             ]}

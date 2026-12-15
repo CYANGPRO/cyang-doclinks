@@ -4,14 +4,15 @@ export const runtime = "nodejs";
 import { NextResponse, type NextRequest } from "next/server";
 import { cronUnauthorizedResponse, isCronAuthorized } from "@/lib/cronAuth";
 import { sql } from "@/lib/db";
-import { scanR2Object, type MalwareScanVerdict } from "@/lib/malwareScan";
+import { scanR2Object, verifyScannerConnection, type MalwareScanVerdict, type ScanEncryption } from "@/lib/malwareScan";
+import { scannableUploadLimit } from "@/lib/malwareScannerConfig";
 import { logSecurityEvent, detectScanFailureSpike, enforceGlobalApiRateLimit } from "@/lib/securityTelemetry";
 import { healScanQueue } from "@/lib/scanQueue";
 import { reportException } from "@/lib/observability";
 import { logCronRun } from "@/lib/cronTelemetry";
 import { getRouteTimeoutMs, isRouteTimeoutError, withRouteTimeout } from "@/lib/routeTimeout";
 
-type Job = {
+type Job = ScanEncryption & {
   id: string;
   doc_id: string;
   r2_bucket: string;
@@ -30,7 +31,21 @@ type ScanFailureUpdate = {
   deadLettered: boolean;
 };
 
-const SCANNER_VERSION = "v4-ovh-clamav-hmac";
+const SCANNER_VERSION = "v5-ovh-clamav-decrypted";
+
+async function verifyIdleDeployment(): Promise<string | null> {
+  const deployment = process.env.VERCEL_DEPLOYMENT_ID;
+  if (process.env.VERCEL_ENV !== "production" || !deployment) return null;
+  const verified = await sql`
+    select 1 from public.security_events
+    where type = 'cron_run_ok' and scope = 'cron:scan'
+      and meta->>'scannerVerifiedDeployment' = ${deployment}
+    limit 1
+  `;
+  if (verified.length) return null;
+  await verifyScannerConnection();
+  return deployment;
+}
 
 async function countQueuedStaleJobs(staleMinutes: number): Promise<QueuedStaleSummary> {
   const staleQueued = (await sql`
@@ -57,15 +72,22 @@ async function claimQueuedJobs(maxJobs: number): Promise<Job[]> {
       order by created_at asc
       limit ${maxJobs}
       for update skip locked
+    ), claimed as (
+      update public.malware_scan_jobs j
+        set status = 'running',
+            attempts = j.attempts + 1,
+            started_at = now(),
+            scanner_version = ${SCANNER_VERSION}
+      from picked p
+      where j.id = p.id
+      returning j.id, j.doc_id, j.r2_bucket, j.r2_key, j.attempts
     )
-    update public.malware_scan_jobs j
-      set status = 'running',
-          attempts = j.attempts + 1,
-          started_at = coalesce(j.started_at, now()),
-          scanner_version = ${SCANNER_VERSION}
-    from picked p
-    where j.id = p.id
-    returning j.id::text as id, j.doc_id::text as doc_id, j.r2_bucket::text as r2_bucket, j.r2_key::text as r2_key, j.attempts::int as attempts
+    select j.*, d.enc_iv, d.enc_key_version, d.enc_wrapped_key, d.enc_wrap_iv, d.enc_wrap_tag
+    from claimed j
+    left join public.docs d on d.id = j.doc_id
+      and d.r2_bucket = j.r2_bucket and d.r2_key = j.r2_key
+      and d.status = 'ready' and coalesce(d.moderation_status, 'active') <> 'deleted'
+      and d.encryption_enabled and d.enc_alg = 'AES-256-GCM'
   `) as unknown as Job[];
 }
 
@@ -73,32 +95,46 @@ async function applyScanVerdict(job: Job, verdict: MalwareScanVerdict): Promise<
   const scanStatus =
     verdict.verdict === "clean" ? "clean" : verdict.verdict === "infected" ? "quarantined" : "quarantined";
 
-  await sql`
-    update public.docs
-    set
-      scan_status = ${scanStatus}::text,
-      risk_level = ${verdict.riskLevel}::text,
-      risk_flags = ${JSON.stringify({ flags: verdict.flags, meta: verdict.meta ?? null, source: "malware_scan" })}::jsonb,
-      moderation_status = case
-        when lower(coalesce(moderation_status, 'active')) in ('disabled', 'deleted') then moderation_status
-        when ${scanStatus}::text = 'clean' and ${verdict.riskLevel}::text <> 'high' then 'active'
-        when ${scanStatus}::text = 'quarantined' or ${verdict.riskLevel}::text = 'high' then 'quarantined'
-        else moderation_status
-      end
-    where id = ${job.doc_id}::uuid
-  `;
-
-  await sql`
+  // A replacement upload has a new IV. Only commit a verdict for the exact object
+  // and claim that were scanned, with both updates in one statement.
+  const applied = await sql`
+    with current_job as (
+      select id from public.malware_scan_jobs
+      where id = ${job.id}::uuid and doc_id = ${job.doc_id}::uuid
+        and status = 'running' and attempts = ${job.attempts}
+        and r2_bucket = ${job.r2_bucket} and r2_key = ${job.r2_key}
+      for update
+    ), updated as (
+      update public.docs
+      set
+        scan_status = ${scanStatus}::text,
+        risk_level = ${verdict.riskLevel}::text,
+        risk_flags = ${JSON.stringify({ flags: verdict.flags, meta: verdict.meta ?? null, source: "malware_scan" })}::jsonb,
+        moderation_status = case
+          when lower(coalesce(moderation_status, 'active')) in ('disabled', 'deleted') then moderation_status
+          when ${scanStatus}::text = 'clean' and ${verdict.riskLevel}::text <> 'high' then 'active'
+          when ${scanStatus}::text = 'quarantined' or ${verdict.riskLevel}::text = 'high' then 'quarantined'
+          else moderation_status
+        end
+      where id = ${job.doc_id}::uuid
+        and exists (select 1 from current_job)
+        and r2_bucket = ${job.r2_bucket} and r2_key = ${job.r2_key}
+        and status = 'ready' and coalesce(moderation_status, 'active') <> 'deleted'
+        and encryption_enabled and enc_alg = 'AES-256-GCM' and enc_iv = ${job.enc_iv}::bytea
+      returning id
+    )
     update public.malware_scan_jobs
     set
       status = ${verdict.verdict === "infected" ? "infected" : verdict.verdict === "clean" ? "clean" : "skipped"}::text,
       finished_at = now(),
-      scanner_version = ${String(verdict.meta?.scannerVersion || verdict.meta?.source || SCANNER_VERSION)},
+      scanner_version = ${SCANNER_VERSION},
       sha256 = ${verdict.sha256},
       result = ${JSON.stringify(verdict)}::jsonb,
       last_error = null
-    where id = ${job.id}::uuid
+    where id in (select id from current_job) and doc_id in (select id from updated)
+    returning id
   `;
+  if (applied.length !== 1) throw new Error("SCAN_CLAIM_OR_DOCUMENT_CHANGED");
 }
 
 async function markScanFailure(args: {
@@ -112,7 +148,7 @@ async function markScanFailure(args: {
   const delayMinutes = Math.min(args.retryMaxMinutes, args.retryBaseMinutes * Math.pow(2, Math.max(0, attempt - 1)));
   const deadLettered = attempt >= args.maxAttempts;
 
-  await sql`
+  const failed = await sql`
     update public.malware_scan_jobs
     set
       status = ${deadLettered ? "dead_letter" : "error"}::text,
@@ -123,9 +159,11 @@ async function markScanFailure(args: {
         else now() + (${Math.floor(delayMinutes)}::text || ' minutes')::interval
       end
     where id = ${args.job.id}::uuid
+      and status = 'running' and attempts = ${attempt}
+    returning id
   `;
 
-  if (deadLettered) {
+  if (deadLettered && failed.length === 1) {
     await sql`
       update public.docs
       set scan_status = case
@@ -133,6 +171,8 @@ async function markScanFailure(args: {
         else 'error'
       end
       where id = ${args.job.doc_id}::uuid
+        and r2_bucket = ${args.job.r2_bucket} and r2_key = ${args.job.r2_key}
+        and enc_iv is not distinct from ${args.job.enc_iv}::bytea
     `;
   }
 
@@ -153,6 +193,7 @@ export type CronScanRouteDeps = {
   healScanQueue: typeof healScanQueue;
   countQueuedStaleJobs: typeof countQueuedStaleJobs;
   claimQueuedJobs: typeof claimQueuedJobs;
+  verifyIdleDeployment: typeof verifyIdleDeployment;
   scanR2Object: typeof scanR2Object;
   applyScanVerdict: typeof applyScanVerdict;
   markScanFailure: typeof markScanFailure;
@@ -172,6 +213,7 @@ const defaultCronScanRouteDeps: CronScanRouteDeps = {
   healScanQueue,
   countQueuedStaleJobs,
   claimQueuedJobs,
+  verifyIdleDeployment,
   scanR2Object,
   applyScanVerdict,
   markScanFailure,
@@ -206,8 +248,7 @@ export async function getCronScanRoute(req: NextRequest, deps: CronScanRouteDeps
     return await deps.withRouteTimeout(
       (async () => {
         const maxJobs = Math.max(1, Math.min(100, Number(process.env.SCAN_CRON_BATCH || 25)));
-        const defaultScanMaxBytes = Number(process.env.UPLOAD_ABSOLUTE_MAX_BYTES || 100 * 1024 * 1024);
-        const absMaxBytes = Math.max(1024 * 1024, Number(process.env.SCAN_ABS_MAX_BYTES || defaultScanMaxBytes));
+        const absMaxBytes = scannableUploadLimit();
         const maxAttempts = Math.max(1, Number(process.env.SCAN_MAX_ATTEMPTS || 5));
         const retryBase = Math.max(1, Number(process.env.SCAN_RETRY_BASE_MINUTES || 5));
         const retryMax = Math.max(retryBase, Number(process.env.SCAN_RETRY_MAX_MINUTES || 720));
@@ -260,6 +301,7 @@ export async function getCronScanRoute(req: NextRequest, deps: CronScanRouteDeps
               bucket: job.r2_bucket,
               key: job.r2_key,
               absMaxBytes,
+              encryption: job,
             });
 
             if (verdict.verdict === "unknown") {
@@ -330,6 +372,7 @@ export async function getCronScanRoute(req: NextRequest, deps: CronScanRouteDeps
           }
         }
 
+        const verifiedDeployment = jobs.length === 0 ? await deps.verifyIdleDeployment() : null;
         const duration = Date.now() - startedAt;
         await deps.logCronRun({
           job: "scan",
@@ -337,6 +380,7 @@ export async function getCronScanRoute(req: NextRequest, deps: CronScanRouteDeps
           durationMs: duration,
           meta: {
             claimed: jobs.length,
+            ...(verifiedDeployment ? { scannerVerifiedDeployment: verifiedDeployment } : {}),
             failed: results.filter((result) => result.ok === false).length,
             deadLetterBacklog: queueHealth.maxAttemptJobs,
             queuedStaleCount,

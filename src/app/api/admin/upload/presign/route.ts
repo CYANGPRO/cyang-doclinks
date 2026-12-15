@@ -18,6 +18,7 @@ import {
   maybeBlockIpOnAbuse,
 } from "@/lib/securityTelemetry";
 import { getActiveMasterKeyOrThrow } from "@/lib/masterKeys";
+import { scannableUploadLimit } from "@/lib/malwareScannerConfig";
 import { appendImmutableAudit } from "@/lib/immutableAudit";
 import { reportException } from "@/lib/observability";
 import { validateUploadType } from "@/lib/uploadTypeValidation";
@@ -160,10 +161,11 @@ export async function postUploadPresignRoute(
 
         const { title, filename } = parsed.data;
         const sizeBytes = parsed.data.sizeBytes ?? null;
-        const absMax = Number(process.env.UPLOAD_ABSOLUTE_MAX_BYTES || 104_857_600); // 100 MB default
-        if (sizeBytes != null && Number.isFinite(absMax) && absMax > 0 && sizeBytes > absMax) {
+        const absMax = scannableUploadLimit();
+        if (sizeBytes != null && sizeBytes > absMax) {
+          const limit = absMax % 1048576 === 0 ? `${absMax / 1048576} MiB` : `${absMax} bytes`;
           return NextResponse.json(
-            { ok: false, error: "FILE_TOO_LARGE", message: `File exceeds absolute limit (${absMax} bytes).` },
+            { ok: false, error: "FILE_TOO_LARGE", message: `Choose a file of ${limit} or less so it can be scanned for malware.` },
             { status: 413 }
           );
         }

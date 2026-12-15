@@ -1,6 +1,7 @@
 // src/app/admin/dashboard/AnalyticsWidgets.tsx
 import Link from "next/link";
 import { sql } from "@/lib/db";
+import { scannableUploadLimit } from "@/lib/malwareScannerConfig";
 import Sparkline from "@/components/Sparkline";
 import {
   getPlanForUser,
@@ -564,11 +565,10 @@ export default async function AnalyticsWidgets({
   const scanVisibilityReady = hasScanJobs;
   const failedUploadsHref = uploadFinalizeFailures24h > 0 ? "/admin/activity" : `/admin/uploads?show=failed&count=${encodeURIComponent(String(presignErrors24h))}`;
   const planDisplayLabel = isOwnerRole ? "Pro" : usagePlanId === "pro" ? "Pro" : "Free";
-  const effectiveMaxFileSizeBytes = isOwnerRole ? 104857600 : usageMaxFileSizeBytes;
-  const fileSizeLimitLabel =
-    effectiveMaxFileSizeBytes == null
-      ? "Unlimited"
-      : `${Math.max(1, Math.floor(effectiveMaxFileSizeBytes / (1024 * 1024)))}MB`;
+  const effectiveMaxFileSizeBytes = Math.min(
+    scannableUploadLimit(), isOwnerRole ? 104857600 : usageMaxFileSizeBytes ?? Infinity
+  );
+  const fileSizeLimitLabel = `${effectiveMaxFileSizeBytes / (1024 * 1024)} MiB`;
 
   return (
     <section className="mb-6">
@@ -599,7 +599,7 @@ export default async function AnalyticsWidgets({
             {usageMaxUploadsPerDay == null ? " / unlimited" : ` / ${fmtInt(usageMaxUploadsPerDay)}`}
           </div>
           {!isOwnerRole && usagePlanId !== "pro" ? (
-            <div className="mt-2 text-xs text-[var(--text-muted)]">Upgrade to Pro for 100MB uploads + Pro presets.</div>
+            <div className="mt-2 text-xs text-[var(--text-muted)]">Upgrade to Pro for more storage and Pro presets.</div>
           ) : null}
           <div className="mt-3">
             {!isOwnerRole && usagePlanId !== "pro" ? (

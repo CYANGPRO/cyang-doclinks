@@ -32,6 +32,36 @@ async function prepareQueuedUpload() {
 }
 
 test.describe("upload runtime proofs", () => {
+  test("an idle scan job records synthetic verification and surfaces connection failures", async () => {
+    const harness = createUploadRuntimeHarness();
+    const events: Array<Record<string, unknown>> = [];
+    const deps = harness.buildCronScanDeps({
+      verifyIdleDeployment: async () => "test-deployment",
+      logCronRun: async (args) => { events.push(args); },
+    });
+    const ok = await getCronScanRoute(harness.makeCronScanRequest(), deps);
+    expect(ok.status).toBe(200);
+    expect(events[0]).toMatchObject({ ok: true, meta: { claimed: 0, scannerVerifiedDeployment: "test-deployment" } });
+    const failed = await getCronScanRoute(harness.makeCronScanRequest(), {
+      ...deps,
+      verifyIdleDeployment: async () => { throw new Error("SCANNER_PROBE_FAILED"); },
+    });
+    expect(failed.status).toBe(500);
+    expect(events[1]).toMatchObject({ ok: false, meta: { error: "SCANNER_PROBE_FAILED" } });
+  });
+
+  test("rejects unscannable files before issuing an upload URL", async () => {
+    const harness = createUploadRuntimeHarness();
+    const response = await postUploadPresignRoute(
+      harness.makeUploadPresignRequest({
+        title: "Large file", filename: "large.pdf", contentType: "application/pdf", sizeBytes: 20 * 1024 * 1024 + 1,
+      }),
+      harness.buildUploadPresignDeps()
+    );
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ error: "FILE_TOO_LARGE", message: expect.stringContaining("scanned") });
+  });
+
   test("runs upload init -> finalize -> scan cron -> release/serve in deterministic local verification mode", async () => {
     const { harness, docId, completeBody, presignBody } = await prepareQueuedUpload();
 
