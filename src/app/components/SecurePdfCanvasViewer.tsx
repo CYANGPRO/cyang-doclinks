@@ -5,16 +5,21 @@ import { detectFileFamily, fileFamilyLabel, isMicrosoftOfficeDocument, type File
 
 type PdfJsModule = {
   GlobalWorkerOptions: { workerSrc: string };
-  getDocument: (src: { data: ArrayBuffer }) => { promise: Promise<PdfDocLike> };
+  getDocument: (src: { data: ArrayBuffer }) => {
+    promise: Promise<PdfDocLike>;
+    destroy: () => Promise<void>;
+  };
 };
 type PdfPageLike = {
   getViewport: (opts: { scale: number }) => { width: number; height: number };
-  render: (opts: { canvasContext: CanvasRenderingContext2D; viewport: { width: number; height: number } }) => { promise: Promise<void> };
+  render: (opts: { canvas: HTMLCanvasElement; viewport: { width: number; height: number }; transform?: number[] }) => {
+    promise: Promise<void>;
+    cancel: () => void;
+  };
 };
 type PdfDocLike = {
   numPages: number;
   getPage: (pageNo: number) => Promise<PdfPageLike>;
-  destroy?: () => Promise<void>;
 };
 
 type PageDims = { width: number; height: number };
@@ -38,30 +43,39 @@ function PdfPageCanvas({
   dims: PageDims;
 }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let cancelled = false;
+    let renderTask: ReturnType<PdfPageLike["render"]> | undefined;
     (async () => {
       const canvas = ref.current;
       if (!canvas || !doc) return;
       const pdfPage = await doc.getPage(pageNo);
       if (cancelled || !canvas) return;
       const viewport = pdfPage.getViewport({ scale });
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
       const dpr = window.devicePixelRatio || 1;
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
       canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
       canvas.style.width = `${Math.floor(viewport.width)}px`;
       canvas.style.height = `${Math.floor(viewport.height)}px`;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      await pdfPage.render({ canvasContext: ctx, viewport }).promise;
-    })();
+      renderTask = pdfPage.render({ canvas, viewport, transform: [dpr, 0, 0, dpr, 0, 0] });
+      await renderTask.promise;
+      if (!cancelled) setFailed(false);
+    })().catch(() => {
+      if (!cancelled) setFailed(true);
+    });
     return () => {
       cancelled = true;
+      renderTask?.cancel();
     };
   }, [doc, pageNo, scale]);
 
-  return <canvas ref={ref} style={{ width: dims.width * scale, height: dims.height * scale }} />;
+  return (
+    <>
+      <canvas ref={ref} style={{ width: dims.width * scale, height: dims.height * scale }} />
+      {failed && <p role="alert">Unable to render page {pageNo}.</p>}
+    </>
+  );
 }
 
 export default function SecurePdfCanvasViewer(props: {
@@ -139,7 +153,8 @@ export default function SecurePdfCanvasViewer(props: {
   useEffect(() => {
     if (mode !== "pdf" || !pdfjs) return;
     let cancelled = false;
-    let localDoc: PdfDocLike | null = null;
+    const controller = new AbortController();
+    let task: ReturnType<PdfJsModule["getDocument"]> | undefined;
     (async () => {
       try {
         const res = await fetch(props.rawUrl, {
@@ -147,17 +162,20 @@ export default function SecurePdfCanvasViewer(props: {
           credentials: "include",
           cache: "no-store",
           headers: { accept: "application/pdf,*/*" },
+          signal: controller.signal,
         });
         if (!res.ok) throw new Error(`Document unavailable (${res.status})`);
         const data = await res.arrayBuffer();
-        const task = pdfjs.getDocument({ data });
-        localDoc = await task.promise;
+        if (cancelled) return;
+        task = pdfjs.getDocument({ data });
+        const localDoc = await task.promise;
         if (cancelled) return;
         setPdfDoc(localDoc);
         const pages = Number(localDoc.numPages || 0);
         setNumPages(pages);
         if (pages > 0) {
           const first = await localDoc.getPage(1);
+          if (cancelled) return;
           const vp = first.getViewport({ scale: 1 });
           setPageDims({ 1: { width: vp.width, height: vp.height } });
         }
@@ -169,7 +187,9 @@ export default function SecurePdfCanvasViewer(props: {
     })();
     return () => {
       cancelled = true;
-      if (localDoc?.destroy) void localDoc.destroy();
+      controller.abort();
+      // PDF.js 6 owns the worker on the loading task, including in-flight loads.
+      void task?.destroy().catch(() => {});
     };
   }, [mode, pdfjs, props.rawUrl]);
 
