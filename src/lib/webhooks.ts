@@ -266,20 +266,18 @@ async function enqueueDeliveries(event: WebhookEvent, ownerId: string, payload: 
 
   try {
     const payloadJson = JSON.stringify(payload ?? null);
-    // Bulk insert.
-    for (const h of selected) {
-      await sql`
-        insert into public.webhook_deliveries (webhook_id, owner_id, event, payload)
-        values (${h.id}::uuid, ${h.owner_id}::uuid, ${event}, ${payloadJson}::jsonb)
-      `;
-    }
-    return true;
+    // One statement prevents a partial insert racing the synchronous fallback.
+    const ids = JSON.stringify(selected.map((h) => h.id));
+    await sql`
+      insert into public.webhook_deliveries (webhook_id, owner_id, event, payload)
+      select hook_id::uuid, ${ownerId}::uuid, ${event}, ${payloadJson}::jsonb
+      from jsonb_array_elements_text(${ids}::jsonb) as hooks(hook_id)
+    `;
   } catch {
     return false;
-  } finally {
-    // A partial batch may already have committed before an insert error.
-    await signalQueueWork("webhooks");
   }
+  await signalQueueWork("webhooks");
+  return true;
 }
 
 async function deliverSyncBestEffort(event: WebhookEvent, ownerId: string, payload: unknown) {
@@ -357,7 +355,7 @@ export async function processWebhookDeliveries(opts?: {
   const maxAttempts = Number.isFinite(maxAttemptsRaw) ? Math.max(1, Math.min(20, Math.floor(maxAttemptsRaw))) : 8;
 
   try {
-    // Grab a small batch of due deliveries. Using FOR UPDATE SKIP LOCKED for concurrency.
+    // Read candidate IDs. A concurrent scheduled run may see the same batch.
     const rows = (await sql`
       with due as (
         select d.id
@@ -392,14 +390,20 @@ export async function processWebhookDeliveries(opts?: {
     let failed = 0;
 
     for (const r of rows) {
-      processed += 1;
-
-      // Mark delivering
-      await sql`
+      // The selection's row locks ended with that SQL statement. Acquire an
+      // atomic per-delivery lease immediately before sending. Its 2-minute
+      // lifetime exceeds the 60-second provider timeout. Compare the exact
+      // lease on completion so a stale sender cannot overwrite a new claim.
+      const [claim] = await sql<{ lease: string }>`
         update public.webhook_deliveries
-        set status = 'delivering', updated_at = now()
+        set status = 'delivering', updated_at = now(), next_attempt_at = now() + interval '2 minutes'
         where id = ${r.id}
+          and status in ('pending','delivering') and next_attempt_at <= now()
+          and attempt_count = ${r.attempt_count}
+        returning next_attempt_at::text as lease
       `;
+      if (!claim) continue;
+      processed += 1;
 
       const body = buildBody(r.event, r.payload);
       let webhookSecret: string | null = null;
@@ -427,6 +431,7 @@ export async function processWebhookDeliveries(opts?: {
             delivered_at = now(),
             updated_at = now()
           where id = ${r.id}
+            and status = 'delivering' and next_attempt_at = ${claim.lease}::timestamptz
         `;
       } else if (shouldDead) {
         dead += 1;
@@ -440,6 +445,7 @@ export async function processWebhookDeliveries(opts?: {
             last_error = ${res.error},
             updated_at = now()
           where id = ${r.id}
+            and status = 'delivering' and next_attempt_at = ${claim.lease}::timestamptz
         `;
       } else {
         failed += 1;
@@ -454,6 +460,7 @@ export async function processWebhookDeliveries(opts?: {
             next_attempt_at = now() + (${delayMs}::int * interval '1 millisecond'),
             updated_at = now()
           where id = ${r.id}
+            and status = 'delivering' and next_attempt_at = ${claim.lease}::timestamptz
         `;
       }
 

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import type { NextRequest } from "next/server";
 import { isCronAuthorized } from "@/lib/cronAuth";
+import { sendDispatch } from "@/lib/queueDispatch";
 import { sql } from "@/lib/db";
 import { getR2Bucket, getR2Prefix, r2Client } from "@/lib/r2";
 
@@ -58,10 +59,15 @@ const store: Store = {
 // The database is authoritative. Failure here must never undo a committed job or send a webhook twice.
 export async function signalQueueWork(queue: Queue, storage = store) {
   if (process.env.VERCEL_ENV !== "production") return;
+  // Invalidate before signalling so an immediate consumer can safely mark
+  // the queue idle again. Both paths are independent of storage failures.
   try {
     await storage.write(queue);
   } catch {
     console.warn("Queue activity hint failed. Full sweep remains scheduled.", queue);
+  }
+  if (process.env.DOCLINKS_DISPATCH_ENABLED === "1" && !(await sendDispatch(queue))) {
+    console.warn("Queue wake unavailable. Using the scheduled sweep.", queue);
   }
 }
 
@@ -80,6 +86,9 @@ export async function runQueueCron(
     return run();
   }
 
+  if (queue === "scan" && process.env.DOCLINKS_DISPATCH_ENABLED === "probe") {
+    if (!(await sendDispatch("probe"))) console.warn("Dispatch probe not acknowledged.");
+  }
   const slot = String(Math.floor(now / 1_800_000));
   // Always sweep at :00 and :30 alongside key rotation. Allow for slight scheduler drift.
   if (new Date(now).getUTCMinutes() % 30 >= 5) {
@@ -95,15 +104,20 @@ export async function runQueueCron(
   }
 
   const response = await run();
-  if (response.ok) {
-    try {
-      // Read the version BEFORE querying. A concurrent enqueue either appears in
-      // Postgres, makes the conditional write fail, or replaces the idle marker.
-      const previous = await storage.read(queue);
-      if (await storage.empty(queue)) await storage.write(queue, { slot, deployment, previous });
-    } catch {
-      console.warn("Queue idle hint not saved. Continuing normal polling.", queue);
-    }
-  }
+  if (response.ok) await rememberIdleQueue(queue, storage, now);
   return response;
+}
+
+export async function rememberIdleQueue(queue: Queue, storage = store, now = Date.now()) {
+  const deployment = process.env.VERCEL_DEPLOYMENT_ID;
+  if (process.env.VERCEL_ENV !== "production" || !deployment) return;
+  const slot = String(Math.floor(now / 1_800_000));
+  try {
+    // Read the version BEFORE querying. A concurrent enqueue either appears in
+    // Postgres, makes the conditional write fail, or replaces the idle marker.
+    const previous = await storage.read(queue);
+    if (await storage.empty(queue)) await storage.write(queue, { slot, deployment, previous });
+  } catch {
+    console.warn("Queue idle hint not saved. Continuing normal polling.", queue);
+  }
 }

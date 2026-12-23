@@ -1,0 +1,31 @@
+{
+  "name": "doclinks-queue-wake",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-02-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true,
+  "kv_namespaces": [
+    {
+      "binding": "PROBE"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "WAKEUPS",
+        "queue": "doclinks-job-wakeups"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "doclinks-job-wakeups",
+        "max_batch_size": 25,
+        "max_batch_timeout": 2,
+        "max_concurrency": 1,
+        "max_retries": 3,
+        "retry_delay": 30
+      }
+    ]
+  }
+}
