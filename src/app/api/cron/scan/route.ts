@@ -10,6 +10,7 @@ import { logSecurityEvent, detectScanFailureSpike, enforceGlobalApiRateLimit } f
 import { healScanQueue } from "@/lib/scanQueue";
 import { reportException } from "@/lib/observability";
 import { logCronRun } from "@/lib/cronTelemetry";
+import { runQueueCron } from "@/lib/cronQueueHints";
 import { getRouteTimeoutMs, isRouteTimeoutError, withRouteTimeout } from "@/lib/routeTimeout";
 
 type Job = ScanEncryption & {
@@ -422,5 +423,5 @@ export async function getCronScanRoute(req: NextRequest, deps: CronScanRouteDeps
 }
 
 export async function GET(req: NextRequest) {
-  return getCronScanRoute(req);
+  return runQueueCron(req, "scan", () => getCronScanRoute(req));
 }

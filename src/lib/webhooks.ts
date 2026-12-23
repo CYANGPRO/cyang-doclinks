@@ -6,7 +6,9 @@
 // - Fallback: if the queue table doesn't exist (or insert fails), send synchronously best-effort.
 
 import crypto from "crypto";
+import { after } from "next/server";
 import { sql } from "@/lib/db";
+import { signalQueueWork } from "@/lib/cronQueueHints";
 import { decryptWebhookSecretForUse } from "@/lib/webhookSecrets";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -274,6 +276,9 @@ async function enqueueDeliveries(event: WebhookEvent, ownerId: string, payload: 
     return true;
   } catch {
     return false;
+  } finally {
+    // A partial batch may already have committed before an insert error.
+    await signalQueueWork("webhooks");
   }
 }
 
@@ -317,6 +322,18 @@ async function deliverSyncBestEffort(event: WebhookEvent, ownerId: string, paylo
  * - Falls back to sync best-effort if queue isn't available.
  */
 export async function emitWebhook(event: WebhookEvent, payload: unknown) {
+  const pending = queueOrDeliverWebhook(event, payload);
+  // Many callers return immediately. Keep the same enqueue and its activity
+  // signal alive after the response without starting a second delivery.
+  try {
+    after(() => pending);
+  } catch {
+    // Standalone callers have no Next.js request context and can await pending.
+  }
+  return pending;
+}
+
+async function queueOrDeliverWebhook(event: WebhookEvent, payload: unknown) {
   try {
     const ownerId = await resolveWebhookOwnerId(payload);
     if (!ownerId) return;

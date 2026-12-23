@@ -14,7 +14,15 @@ Current schedules:
 
 Notes:
 - `/api/cron/nightly` already runs the aggregate and billing-maintenance work, so those jobs are no longer scheduled separately from Cloudflare.
-- The 10-minute trigger is intentional so Neon can autosuspend between idle periods instead of being poked every minute.
+- Keep the ten-minute trigger. In Vercel production, authenticated calls from this Worker check both queues in Postgres at :00 and :30 UTC alongside key rotation. The intermediate ticks can skip a verified empty queue. Manual calls continue to process normally.
+
+### Queue activity hints
+
+DocLinks reserves the private R2 keys `.doclinks-internal/cron-v1/scan` and `.doclinks-internal/cron-v1/webhooks`, outside the upload prefix. Each holds a random version and, only after a successful empty-queue check, the deployment and half-hour slot. No document data or credentials belong there. No additional Worker configuration or bucket is required.
+
+Each application enqueue (including administrative retries and test deliveries) replaces its marker. New queue writers must call `signalQueueWork` after committing. Running jobs and delayed retries keep normal polling. A missing, stale or unreadable marker triggers the regular database check. If a signal fails or a row is inserted outside the application, the next half-hour sweep picks up the work when the scheduler and database are available. Pending documents stay blocked until verified clean. The normal cron endpoints return `skipped: "idle_queue"` for a skipped tick. Those ticks do not create a database heartbeat.
+
+To verify, look for successful full runs twice an hour, intermediate idle responses on empty queues, and normal processing after a new enqueue. Monitor the Vercel logs for queue hint warnings. Reverting the app change restores full ten-minute checks without a database migration.
 
 ## What you need to do in the app (cyang-doclinks)
 

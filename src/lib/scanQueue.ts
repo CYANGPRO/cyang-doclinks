@@ -1,5 +1,6 @@
 // src/lib/scanQueue.ts
 import { sql } from "@/lib/db";
+import { signalQueueWork } from "@/lib/cronQueueHints";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_BUCKET_LEN = 128;
@@ -58,14 +59,18 @@ export async function enqueueDocScan(opts: { docId: string; bucket: string; key:
   `;
 
   // Mark pending (do not override quarantine/disabled/deleted).
-  await sql`
-    update public.docs
-      set scan_status = case
-        when lower(coalesce(moderation_status,'active')) in ('disabled','quarantined','deleted') then scan_status
-        else 'pending'
-      end
-    where id = ${docId}::uuid
-  `;
+  try {
+    await sql`
+      update public.docs
+        set scan_status = case
+          when lower(coalesce(moderation_status,'active')) in ('disabled','quarantined','deleted') then scan_status
+          else 'pending'
+        end
+      where id = ${docId}::uuid
+    `;
+  } finally {
+    await signalQueueWork("scan");
+  }
 }
 
 export async function healScanQueue(args?: {

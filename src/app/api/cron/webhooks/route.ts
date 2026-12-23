@@ -4,9 +4,14 @@ import { NextResponse, type NextRequest } from "next/server";
 import { cronUnauthorizedResponse, isCronAuthorized } from "@/lib/cronAuth";
 import { processWebhookDeliveries } from "@/lib/webhooks";
 import { logCronRun } from "@/lib/cronTelemetry";
+import { runQueueCron } from "@/lib/cronQueueHints";
 import { enforceGlobalApiRateLimit } from "@/lib/securityTelemetry";
 
 export async function GET(req: NextRequest) {
+  return runQueueCron(req, "webhooks", () => processCronWebhooks(req));
+}
+
+async function processCronWebhooks(req: NextRequest) {
   const rl = await enforceGlobalApiRateLimit({
     req,
     scope: "ip:cron_webhooks",

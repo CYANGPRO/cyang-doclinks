@@ -3,6 +3,7 @@
 
 import { revalidatePath } from "next/cache";
 import { sql } from "@/lib/db";
+import { signalQueueWork } from "@/lib/cronQueueHints";
 import { requireUser } from "@/lib/authz";
 import {
   normalizeWebhookEvents,
@@ -142,6 +143,8 @@ export async function testWebhookAction(formData: FormData): Promise<void> {
       insert into public.webhook_deliveries (webhook_id, owner_id, event, payload)
       values (${id}::uuid, ${u.id}::uuid, 'webhook.test', ${JSON.stringify(payload)}::jsonb)
     `;
+
+    await signalQueueWork("webhooks");
 
     // Try to deliver immediately for nicer UX.
     await processWebhookDeliveries({ maxBatch: 5, maxAttempts: 8 });

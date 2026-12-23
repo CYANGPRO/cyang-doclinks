@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/authz";
 import { sql } from "@/lib/db";
+import { signalQueueWork } from "@/lib/cronQueueHints";
 import { enforceGlobalApiRateLimit, logSecurityEvent } from "@/lib/securityTelemetry";
 import { resolvePublicAppBaseUrl } from "@/lib/publicBaseUrl";
 import { getRouteTimeoutMs, isRouteTimeoutError, withRouteTimeout } from "@/lib/routeTimeout";
@@ -124,6 +125,7 @@ export async function POST(req: Request) {
         `) as unknown as Array<{ requeued: number }>;
 
         const requeued = Number(rows?.[0]?.requeued ?? 0);
+        if (requeued > 0) await signalQueueWork("scan");
 
         await sql`
           update public.docs d
