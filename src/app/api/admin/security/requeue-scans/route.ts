@@ -46,21 +46,8 @@ export async function POST(req: Request) {
           .trim()
           .toLowerCase();
         const scope: "all" | "quarantined" = scopeRaw === "quarantined" ? "quarantined" : "all";
-        const candidateScopeClause =
-          scope === "quarantined"
-            ? sql`
-              and (
-                lower(coalesce(d.scan_status::text, 'unscanned')) = 'quarantined'
-                or lower(coalesce(d.moderation_status::text, 'active')) = 'quarantined'
-              )
-            `
-            : sql`
-              and (
-                lower(coalesce(d.scan_status::text, 'unscanned')) in ('pending', 'unscanned', 'queued', 'running', 'error', 'quarantined')
-                or lower(coalesce(d.moderation_status::text, 'active')) = 'quarantined'
-              )
-            `;
-
+        // Commit the queue change and pending status together. Otherwise a fast
+        // event consumer could finish a scan before the pending update.
         const rows = (await sql`
           with candidates as (
             select d.id, d.r2_bucket, d.r2_key
@@ -68,7 +55,12 @@ export async function POST(req: Request) {
             where coalesce(d.status::text, 'ready') <> 'deleted'
               and d.r2_bucket is not null
               and d.r2_key is not null
-              ${candidateScopeClause}
+              and (
+                lower(coalesce(d.moderation_status::text, 'active')) = 'quarantined'
+                or lower(coalesce(d.scan_status::text, 'unscanned')) = 'quarantined'
+                or (${scope}::text = 'all' and
+                  lower(coalesce(d.scan_status::text, 'unscanned')) in ('pending','unscanned','queued','running','error'))
+              )
           ),
           upserted as (
             insert into public.malware_scan_jobs (doc_id, r2_bucket, r2_key, status, attempts, next_retry_at, started_at, finished_at, last_error)
@@ -119,6 +111,13 @@ export async function POST(req: Request) {
                 else public.malware_scan_jobs.last_error
               end
             returning doc_id
+          ), marked as (
+            update public.docs d
+            set scan_status = 'pending'
+            from upserted u
+            where d.id = u.doc_id
+              and coalesce(d.status::text, 'ready') <> 'deleted'
+              and lower(coalesce(d.moderation_status::text, 'active')) not in ('disabled', 'deleted')
           )
           select count(*)::int as requeued
           from upserted
@@ -126,18 +125,6 @@ export async function POST(req: Request) {
 
         const requeued = Number(rows?.[0]?.requeued ?? 0);
         if (requeued > 0) await signalQueueWork("scan");
-
-        await sql`
-          update public.docs d
-          set scan_status = case
-            when lower(coalesce(d.moderation_status::text, 'active')) in ('disabled', 'deleted') then d.scan_status
-            else 'pending'
-          end
-          where coalesce(d.status::text, 'ready') <> 'deleted'
-            and d.r2_bucket is not null
-            and d.r2_key is not null
-            ${candidateScopeClause}
-        `;
 
         void logSecurityEvent({
           type: "malware_scan_requeue_all",
